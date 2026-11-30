@@ -14,7 +14,7 @@ import numpy as np
 from scipy.signal import spectrogram
 
 from cnc_sonify.config import AUDIO_DEFAULTS
-from cnc_sonify.core import DRONE_SOURCES, SonifySettings, SonifyResult, sonify_recording, write_wav
+from cnc_sonify.core import SonifySettings, SonifyResult, sonify_recording, write_wav
 from cnc_sonify.loader import ParquetReadError, ParquetSource, SchemaError
 from cnc_sonify.paths import resolve_input, resolve_output
 
@@ -119,10 +119,6 @@ def main():
     ap.add_argument("--vibration", type=float, default=AUDIO_DEFAULTS["gain_vibration"])
     ap.add_argument("--drone", type=float, default=AUDIO_DEFAULTS["gain_drone"],
                     help="drone level (0 turns the layer silent)")
-    ap.add_argument("--drone-source", default=AUDIO_DEFAULTS["drone_source"],
-                    choices=list(DRONE_SOURCES),
-                    help="'auto' uses Vatimetro when present, else the accelerometer "
-                         "RMS envelope; 'off' disables the drone")
     ap.add_argument("--drone-engine", default=AUDIO_DEFAULTS["drone_engine"],
                     choices=["auto", "numpy", "strauss"])
     ap.add_argument("--debug", action="store_true",
@@ -130,17 +126,18 @@ def main():
                          "file cannot be read")
     args = ap.parse_args()
 
-    for speed, y_max in zip((2.0, 4.0), (6000, 12000)):
-        settings = SonifySettings(
-            out_sr=args.sr, speed=speed,
-            gain_vibration=args.vibration, gain_drone=args.drone,
-            drone_source=args.drone_source, drone_engine=args.drone_engine,
-            left=args.left, right=args.right,
-        )
-        out_dir = resolve_output(args.out_dir) / f"voltage_{args.drone_engine}" / f"speed_{int(speed)}"
-        for src_path in args.input_dir.glob("*.parquet"):
-            data_path = resolve_input(src_path)
-            path_iter(data_path, out_dir, settings, y_max, is_debug=args.debug)
+    for a_drone in ("auto","off"):
+        for speed, y_max in zip((2.0, 4.0), (6000, 12000)):
+            settings = SonifySettings(
+                out_sr=args.sr, speed=speed,
+                gain_vibration=args.vibration, gain_drone=args.drone,
+                drone_source=a_drone, drone_engine=args.drone_engine,
+                left=args.left, right=args.right,
+            )
+            out_dir = resolve_output(args.out_dir) / f"voltage_{a_drone}" / f"speed_{int(speed)}"
+            for src_path in args.input_dir.glob("*.parquet"):
+                data_path = resolve_input(src_path)
+                path_iter(data_path, out_dir, settings, y_max, is_debug=args.debug)
 
 if __name__=="__main__":
     main()
