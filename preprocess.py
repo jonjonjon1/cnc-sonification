@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 from scipy.signal import spectrogram
 import hashlib
+import json
 
 from cnc_sonify.loader import (
     ParquetReadError,

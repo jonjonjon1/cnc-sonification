@@ -200,7 +200,7 @@ def render_panel(slot: str, col, files: list[str], names: list[str],
 # --------------------------------------------------------------------------
 with st.sidebar:
     st.header("Settings")
-    data_dir = st.text_input("Parquet folder", str(HERE / "data" / "ideko" / "unprocessed"))
+    data_dir = st.text_input("Parquet folder", str(HERE / "data" / "ideko" / "processed"))
 
     speed = st.select_slider(
         "Playback speed-up", options=[1, 2, 4, 8],
