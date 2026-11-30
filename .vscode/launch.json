@@ -1,0 +1,45 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "CLI: sonify a demo recording",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/sonify.py",
+      "args": [
+        "data/demo/type1_power.parquet",
+        "--row", "1",
+        "-o", "out/type1_row1.wav",
+        "--speed", "4"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "Streamlit app",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "streamlit",
+      "args": ["run", "app.py"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": false
+    },
+    {
+      "name": "Graph",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/graph.py",
+      "args": [
+        "data/ideko/unprocessed",
+        "-o", "output",
+        "--vibration", "0.9"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    }
+  ]
+}
+
