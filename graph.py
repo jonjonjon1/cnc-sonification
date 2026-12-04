@@ -15,7 +15,7 @@ from scipy.signal import spectrogram
 
 from cnc_sonify.config import AUDIO_DEFAULTS
 from cnc_sonify.core import SonifySettings, SonifyResult, sonify_recording, write_wav
-from cnc_sonify.loader import ParquetReadError, ParquetSource, SchemaError
+from cnc_sonify.loader import ParquetReadError, ParquetSource, SchemaError, Recording
 from cnc_sonify.paths import resolve_input, resolve_output
 
 def _fmt_vars(variables: dict, limit: int = 6) -> str:
@@ -24,7 +24,7 @@ def _fmt_vars(variables: dict, limit: int = 6) -> str:
     items = list(variables.items())[:limit]
     return ", ".join(f"{k}={v}" for k, v in items)
 
-def sonify(src: ParquetSource, settings: SonifySettings, rec: int) -> SonifyResult:
+def sonify(src: ParquetSource, settings: SonifySettings, rec: Recording) -> SonifyResult:
 
     print(f"  {src.describe()}")
 

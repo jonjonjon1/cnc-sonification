@@ -33,7 +33,7 @@
       "program": "${workspaceFolder}/graph.py",
       "args": [
         "data/ideko/unprocessed",
-        "-o", "output",
+        "--out-dir", "output",
         "--vibration", "0.9"
       ],
       "cwd": "${workspaceFolder}",

@@ -20,6 +20,8 @@ Typical use::
 
 from __future__ import annotations
 
+from typing import Any
+
 import json
 import re
 import traceback
@@ -374,18 +376,26 @@ class ParquetSource:
     fs            sample frequency used for display (per recording if it varies).
     """
 
+    _INIT_SAMPLE_ROWS = 2_048
+
     def __init__(self, path: str | Path, schema: dict | None = None):
         self.path = Path(path)
         self.schema = schema or SCHEMA
         self.warnings: list[str] = []
         self._infos: list[RecordingInfo] | None = None
         self._segments: list[tuple[int, int]] | None = None
+        self._df_cache: pd.DataFrame | None = None
 
         pf: pq.ParquetFile | None = None
         try:
             pf = pq.ParquetFile(str(self.path))
             self._file_meta = _file_metadata(pf, self.schema)
-            self._df, self.index_columns = _read_frame(pf.read())
+            self.file_columns = list(pf.schema_arrow.names)
+
+            sample_df, self.index_columns = self._read_sample(
+                pf, max_rows=self._INIT_SAMPLE_ROWS
+            )
+            self._sample_df = sample_df
         except FileNotFoundError:
             raise
         except Exception as exc:  # noqa: BLE001 - every read failure is reported alike
@@ -394,8 +404,7 @@ class ParquetSource:
 
         # Column names as stored in the file, and the data columns actually used
         # (index columns removed; they are not signals, variables or boundaries).
-        self.file_columns = list(pf.schema_arrow.names)
-        self.columns = list(self._df.columns)
+        self.columns = list(self._sample_df.columns)
         if self.index_columns:
             listed = ", ".join(f"`{c}`" for c in self.index_columns)
             self.warnings.append(
@@ -403,8 +412,11 @@ class ParquetSource:
                 f"signal; the row order in the file is the sample order"
             )
 
-        list_types = {f.name for f in pf.schema_arrow
-                      if _is_list_type(f.type) and f.name in self._df.columns}
+        list_types = {
+            f.name
+            for f in pf.schema_arrow
+            if _is_list_type(f.type) and f.name in self._sample_df.columns
+        }
         self.layout = self._detect_layout(list_types)
         self.channels = self._detect_channels()
         token = self.schema.get("accel_token", "Acel").lower()
@@ -429,8 +441,12 @@ class ParquetSource:
 
         power_col = self.schema.get("power_column")
         self.power_channel = power_col if power_col in self.channels else None
-        if power_col and self.power_channel is None and power_col in self.columns \
-                and power_col not in self.schema["metadata_columns"]:
+        if (
+            power_col
+            and self.power_channel is None
+            and power_col in self.columns
+            and power_col not in self.schema["metadata_columns"]
+        ):
             self.warnings.append(
                 f"column '{power_col}' does not hold a usable time series; "
                 f"the drone will use the accelerometer envelope instead"
@@ -438,6 +454,107 @@ class ParquetSource:
 
         self.default_left, self.default_right = default_channels(accel, self.schema)
         self.fs = self._file_fs()
+        # Release the small initial sample after discovery is complete.
+        del self._sample_df
+
+    @property
+    def _df(self) -> pd.DataFrame:
+        """Lazy full-file DataFrame fallback for backwards compatibility."""
+        if self._df_cache is None:
+            pf = pq.ParquetFile(str(self.path))
+            self._df_cache, _ = _read_frame(pf.read())
+        return self._df_cache
+
+    def _open_pf(self) -> pq.ParquetFile:
+        return pq.ParquetFile(str(self.path))
+
+    def _read_sample(
+        self, pf: pq.ParquetFile, max_rows: int = 2_048
+    ) -> tuple[pd.DataFrame, list[str]]:
+        if pf.metadata.num_rows == 0:
+            return _read_frame(pa.Table.from_batches([], schema=pf.schema_arrow))
+
+        # Probe with a tiny batch first in case rows contain huge arrays.
+        probe_size = min(16, max_rows, pf.metadata.num_rows)
+        probe_batch = next(
+            pf.iter_batches(batch_size=probe_size, columns=list(pf.schema_arrow.names)),
+            None,
+        )
+        if probe_batch is None:
+            return _read_frame(pa.Table.from_batches([], schema=pf.schema_arrow))
+
+        probe_df, idx_cols = _read_frame(pa.Table.from_batches([probe_batch]))
+
+        # Estimate whether rows are heavy (e.g., list columns with large element counts).
+        heavy_row = False
+        for col in probe_df.columns:
+            if len(probe_df[col]) > 0 and _cell_length(probe_df[col].iloc[0]) > 1_024:
+                heavy_row = True
+                break
+
+        if heavy_row or max_rows <= probe_size:
+            return probe_df.iloc[:max_rows].reset_index(drop=True), idx_cols
+
+        target_rows = min(max_rows, pf.metadata.num_rows)
+        batch = next(
+            pf.iter_batches(batch_size=target_rows, columns=list(pf.schema_arrow.names)),
+            None,
+        )
+        if batch is None:
+            return probe_df, idx_cols
+        if batch.num_rows > target_rows:
+            batch = batch.slice(0, target_rows)
+        return _read_frame(pa.Table.from_batches([batch]))
+
+    def _iter_row_range(
+        self,
+        pf: pq.ParquetFile,
+        start: int,
+        end: int,
+        columns: list[str],
+        batch_size: int = 50_000,
+    ):
+        """Yield ``(batch_start_row, df_slice)`` for rows in ``[start, end)``."""
+        if end <= start or not columns:
+            return
+
+        cursor = 0
+        for batch in pf.iter_batches(batch_size=batch_size, columns=columns):
+            b_start = cursor
+            b_end = cursor + batch.num_rows
+            cursor = b_end
+
+            if b_end <= start:
+                continue
+            if b_start >= end:
+                break
+
+            slice_start = max(0, start - b_start)
+            slice_end = min(batch.num_rows, end - b_start)
+            if slice_end > slice_start:
+                sub_batch = batch.slice(slice_start, slice_end - slice_start)
+                df_sub, _ = _read_frame(pa.Table.from_batches([sub_batch]))
+                yield b_start + slice_start, df_sub
+
+    def _read_row_range(
+        self,
+        pf: pq.ParquetFile,
+        start: int,
+        end: int,
+        columns: list[str],
+        batch_size: int = 50_000,
+    ) -> pd.DataFrame:
+        parts = [
+            df_sub
+            for _, df_sub in self._iter_row_range(
+                pf, start, end, columns=columns, batch_size=batch_size
+            )
+        ]
+        if not parts:
+            return pd.DataFrame(columns=columns)
+        if len(parts) == 1:
+            return parts[0].reset_index(drop=True)
+        return pd.concat(parts, ignore_index=True)
 
     # -- detection ---------------------------------------------------------
     def _detect_layout(self, list_types: set[str]) -> str:
@@ -446,7 +563,11 @@ class ParquetSource:
         for name in self.columns:
             if name in meta:
                 continue
-            if name in list_types and _cell_length(self._df[name].iloc[0]) > 1:
+            if (
+                name in list_types
+                and len(self._sample_df) > 0
+                and _cell_length(self._sample_df[name].iloc[0]) > 1
+            ):
                 has_arrays = True
                 break
         detected = "row" if has_arrays else "samples"
@@ -468,8 +589,10 @@ class ParquetSource:
         for name in self.columns:
             if name in meta or _looks_like_id(name, self.schema):
                 continue
-            col = self._df[name]
+            col = self._sample_df[name]
             if self.layout == "row":
+                if len(col) == 0:
+                    continue
                 if _cell_length(col.iloc[0]) > 1:
                     found.append(name)
                 elif not _is_missing(col.iloc[0]):
@@ -492,13 +615,49 @@ class ParquetSource:
         return found
 
     def _file_fs(self) -> float:
-        info = self.infos()
-        if not info:
-            return float(self.schema["default_fs"])
-        first = info[0]
-        if first.duration_s > 0:
-            return first.n_samples / first.duration_s
-        return float(self.schema["default_fs"])
+        fs_col = self.schema.get("fs_column")
+        fs_meta_key = self.schema.get("fs_metadata_key")
+        default_fs = float(self.schema["default_fs"])
+
+        # 1. Check the initial sample first (already in memory during __init__)
+        if hasattr(self, "_sample_df") and len(self._sample_df) > 0:
+            first_row = self._sample_df.iloc[0]
+            meta = self._meta_from_row(first_row)
+            if self._has_fs(meta):
+                fs = self._fs_from(meta)
+                if self.layout == "row":
+                    lengths = [len(_to_array(first_row[c])) for c in self.channels]
+                    non_empty = [x for x in lengths if x]
+                    n_samples = min(non_empty) if non_empty else 0
+                    duration_s = float(n_samples / fs) if fs else 0.0
+                    if duration_s > 0:
+                        return n_samples / duration_s
+                return fs
+
+        # 2. Check file-level metadata or read just 1 row of fs_col if configured
+        if fs_meta_key and not _is_missing(self._file_meta.get(fs_meta_key)):
+            try:
+                val = float(self._file_meta[fs_meta_key])
+                if val > 0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+
+        if fs_col and fs_col in self.file_columns:
+            pf = self._open_pf()
+            if pf.metadata.num_rows > 0:
+                batch = next(pf.iter_batches(batch_size=1, columns=[fs_col]), None)
+                if batch is not None and batch.num_rows > 0:
+                    raw_val = _as_python(batch.column(0)[0].as_py())
+                    if not _is_missing(raw_val):
+                        try:
+                            val = float(raw_val)
+                            if val > 0:
+                                return val
+                        except (TypeError, ValueError):
+                            pass
+
+        return default_fs
 
     # -- recordings --------------------------------------------------------
     @property
@@ -509,7 +668,9 @@ class ParquetSource:
         """Row ranges of the individual recordings in a ``samples`` file."""
         if self._segments is not None:
             return self._segments
-        n = len(self._df)
+
+        pf = self._open_pf()
+        n = pf.metadata.num_rows
         if self.layout == "row" or n == 0:
             self._segments = [(i, i + 1) for i in range(n)]
             return self._segments
@@ -517,17 +678,42 @@ class ParquetSource:
         seg_cols = self.schema.get("segment_columns")
         if not seg_cols:
             seg_cols = [c for c in self.columns if c not in self.channels]
-        codes = []
-        for c in seg_cols:
-            code, _ = pd.factorize(self._df[c].to_numpy(), use_na_sentinel=False)
-            codes.append(code)
-        if not codes:
+        seg_cols = [c for c in seg_cols if c in self.columns]
+        if not seg_cols:
             self._segments = [(0, n)]
             return self._segments
 
-        mat = np.column_stack(codes)
-        change = np.any(mat[1:] != mat[:-1], axis=1)
-        starts = np.concatenate([[0], np.flatnonzero(change) + 1]).astype(int)
+        starts_list: list[int] = [0]
+        prev_last_row: np.ndarray | None = None
+        offset = 0
+
+        for batch in pf.iter_batches(batch_size=50_000, columns=seg_cols):
+            if batch.num_rows == 0:
+                continue
+
+            cols_codes = [
+                pd.factorize(
+                    batch.column(c).to_numpy(zero_copy_only=False),
+                    use_na_sentinel=False,
+                )[0]
+                for c in seg_cols
+            ]
+            batch_codes = np.column_stack(cols_codes)
+
+            if prev_last_row is not None and np.any(batch_codes[0] != prev_last_row):
+                starts_list.append(offset)
+
+            if batch_codes.shape[0] > 1:
+                local_changes = np.flatnonzero(
+                    np.any(batch_codes[1:] != batch_codes[:-1], axis=1)
+                ) + 1
+                starts_list.extend((offset + local_changes).tolist())
+
+            prev_last_row = batch_codes[-1].copy()
+            offset += batch_codes.shape[0]
+            del cols_codes, batch_codes, batch
+
+        starts = np.asarray(starts_list, dtype=int)
 
         if len(starts) > MAX_SEGMENTS:
             self.warnings.append(
@@ -535,8 +721,24 @@ class ParquetSource:
                 f"like per-sample variation rather than one block per recording; "
                 f"falling back to grouping by identical metadata values"
             )
-            key = np.column_stack([pd.factorize(mat[i], use_na_sentinel=False)[0]
-                                   for i in range(mat.shape[1])])
+            all_rows: list[np.ndarray] = []
+            for batch in pf.iter_batches(batch_size=50_000, columns=seg_cols):
+                if batch.num_rows == 0:
+                    continue
+                cols_codes = [
+                    pd.factorize(
+                        batch.column(c).to_numpy(zero_copy_only=False),
+                        use_na_sentinel=False,
+                    )[0]
+                    for c in seg_cols
+                ]
+                all_rows.append(np.column_stack(cols_codes))
+                del cols_codes, batch
+            mat = np.vstack(all_rows) if all_rows else np.empty((0, len(seg_cols)), dtype=int)
+            del all_rows
+            key = np.column_stack(
+                [pd.factorize(mat[:, i], use_na_sentinel=False)[0] for i in range(mat.shape[1])]
+            )
             _, first = np.unique(key, axis=0, return_index=True)
             starts = np.sort(first)
 
@@ -547,7 +749,7 @@ class ParquetSource:
     def _meta_from_row(self, row: pd.Series) -> dict[str, Any]:
         meta: dict[str, Any] = {}
         for col in self.columns:
-            if col in self.channels:
+            if col in self.channels or col not in row.index:
                 continue
             meta[col] = _as_python(row[col]) if not _is_missing(row[col]) else None
         for key, value in self._file_meta.items():
@@ -557,8 +759,7 @@ class ParquetSource:
     def _row_channels(self, row: pd.Series) -> dict[str, np.ndarray]:
         return {c: _to_array(row[c]) for c in self.channels}
 
-    def _slice_channels(self, start: int, end: int) -> dict[str, np.ndarray]:
-        sub = self._df.iloc[start:end]
+    def _slice_channels_from_df(self, sub: pd.DataFrame) -> dict[str, np.ndarray]:
         return {c: sub[c].to_numpy(dtype=float, copy=True) for c in self.channels}
 
     def infos(self) -> list[RecordingInfo]:
@@ -566,27 +767,77 @@ class ParquetSource:
         if self._infos is not None:
             return self._infos
 
+        pf = self._open_pf()
+        segs = self.segments()
+        if not segs:
+            self._infos = []
+            return self._infos
+
+        meta_cols = [c for c in self.columns if c not in self.channels]
+        start_to_indices: dict[int, list[int]] = {}
+        for idx, (start, _) in enumerate(segs):
+            start_to_indices.setdefault(start, []).append(idx)
+
+        needed_starts = sorted(start_to_indices.keys())
+        next_pos = 0
+        meta_by_start: dict[int, dict[str, Any]] = {}
+
+        if meta_cols and next_pos < len(needed_starts):
+            cursor = 0
+            for batch in pf.iter_batches(batch_size=50_000, columns=meta_cols):
+                b_start = cursor
+                b_end = cursor + batch.num_rows
+                cursor = b_end
+
+                while next_pos < len(needed_starts) and needed_starts[next_pos] < b_end:
+                    target = needed_starts[next_pos]
+                    if target >= b_start:
+                        row_df, _ = _read_frame(
+                            pa.Table.from_batches([batch.slice(target - b_start, 1)])
+                        )
+                        row = row_df.iloc[0] if len(row_df) > 0 else pd.Series(dtype=object)
+                        meta_by_start[target] = self._meta_from_row(row)
+                        del row_df
+                    next_pos += 1
+
+                del batch
+                if next_pos >= len(needed_starts):
+                    break
+
+        # Any start offset without meta_cols still gets file-level metadata
+        for target in needed_starts:
+            if target not in meta_by_start:
+                meta_by_start[target] = self._meta_from_row(pd.Series(dtype=object))
+
         out: list[RecordingInfo] = []
-        for i, (start, end) in enumerate(self.segments()):
+        for i, (start, end) in enumerate(segs):
+            meta = meta_by_start[start]
             if self.layout == "row":
-                row = self._df.iloc[start]
-                meta = self._meta_from_row(row)
-                lengths = [len(_to_array(row[c])) for c in self.channels]
+                row_df = self._read_row_range(pf, start, start + 1, columns=self.channels)
+                row = row_df.iloc[0] if len(row_df) > 0 else pd.Series(dtype=object)
+                lengths = [
+                    len(_to_array(row[c])) if c in row.index else 0
+                    for c in self.channels
+                ]
+                del row_df
             else:
-                meta = self._meta_from_row(self._df.iloc[start])
                 lengths = [end - start] * len(self.channels)
+
             non_empty = [x for x in lengths if x]
             n = min(non_empty) if non_empty else (end - start)
             fs = self._fs_from(meta)
-            out.append(RecordingInfo(
-                index=i,
-                defective=_parse_flag(self._defect_raw(meta), self.schema),
-                defective_raw=_as_python(self._defect_raw(meta)),
-                variables=self._variables(meta),
-                n_samples=int(n),
-                duration_s=float(n / fs) if fs else 0.0,
-                layout=self.layout,
-            ))
+            out.append(
+                RecordingInfo(
+                    index=i,
+                    defective=_parse_flag(self._defect_raw(meta), self.schema),
+                    defective_raw=_as_python(self._defect_raw(meta)),
+                    variables=self._variables(meta),
+                    n_samples=int(n),
+                    duration_s=float(n / fs) if fs else 0.0,
+                    layout=self.layout,
+                )
+            )
+
         self._infos = out
         return out
 
@@ -616,14 +867,21 @@ class ParquetSource:
         return meta.get(key) if key else None
 
     def _variables(self, meta: dict[str, Any]) -> dict[str, Any]:
-        skip = {self.schema["fs_column"], self.schema["fs_metadata_key"],
-                self.schema["defect_column"], self.schema["defect_metadata_key"],
-                self.schema["metadata_json_key"]}
+        skip = {
+            self.schema["fs_column"],
+            self.schema["fs_metadata_key"],
+            self.schema["defect_column"],
+            self.schema["defect_metadata_key"],
+            self.schema["metadata_json_key"],
+        }
         wanted = self.schema.get("variable_columns")
         if wanted is not None:
             return {k: meta[k] for k in wanted if k in meta}
-        return {k: v for k, v in meta.items()
-                if k not in skip and k not in self.channels and not _is_missing(v)}
+        return {
+            k: v
+            for k, v in meta.items()
+            if k not in skip and k not in self.channels and not _is_missing(v)
+        }
 
     # -- one recording -----------------------------------------------------
     def load(self, index: int = 0) -> Recording:
@@ -638,13 +896,20 @@ class ParquetSource:
             )
         notes = list(self.warnings)
         start, end = segments[index]
+        pf = self._open_pf()
+        meta_cols = [c for c in self.columns if c not in self.channels]
+
         if self.layout == "row":
-            row = self._df.iloc[start]
+            row_df = self._read_row_range(pf, start, start + 1, columns=self.columns)
+            row = row_df.iloc[0]
             channels = self._row_channels(row)
             meta = self._meta_from_row(row)
         else:
-            meta = self._meta_from_row(self._df.iloc[start])
-            channels = self._slice_channels(start, end)
+            meta_df = self._read_row_range(pf, start, start + 1, columns=meta_cols)
+            meta_row = meta_df.iloc[0] if len(meta_df) > 0 else pd.Series(dtype=object)
+            meta = self._meta_from_row(meta_row)
+            chan_df = self._read_row_range(pf, start, end, columns=self.channels)
+            channels = self._slice_channels_from_df(chan_df)
 
         # ragged channels -> common length
         lengths = {c: len(a) for c, a in channels.items()}
@@ -706,8 +971,9 @@ class ParquetSource:
         return " | ".join(parts)
 
 
-def load_recording(path: str | Path, index: int = 0,
-                   schema: dict | None = None) -> Recording:
+def load_recording(
+    path: str | Path, index: int = 0, schema: dict | None = None
+) -> Recording:
     """Convenience: open ``path`` and load one recording (row ``index``)."""
     return ParquetSource(path, schema).load(index)
 
