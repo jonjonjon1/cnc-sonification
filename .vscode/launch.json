@@ -32,8 +32,22 @@
       "request": "launch",
       "program": "${workspaceFolder}/graph.py",
       "args": [
-        "data/ideko/unprocessed",
-        "--out-dir", "output",
+        "data/ideko/processed",
+        "--out-dir", "test/ideko",
+        "--vibration", "0.9"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "testgraph",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/graph.py",
+      "args": [
+        "../../datasets/processed_piecuch_2025",
+        "--out-dir", "test",
         "--vibration", "0.9"
       ],
       "cwd": "${workspaceFolder}",

@@ -1,6 +1,8 @@
 .png
 .wav
 .parquet
+*.py[cod]
 
 output/
 data/
+__pycache__/

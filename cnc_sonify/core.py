@@ -100,7 +100,9 @@ def _poly_ratio(fs_in: float, fs_out: float, speed: float) -> tuple[int, int]:
     """Integer up/down factors for resample_poly for one speed factor."""
     if speed <= 0:
         raise ValueError("speed must be positive")
-    frac = Fraction(fs_out / (speed * fs_in)).limit_denominator(20000)
+    if fs_in <= 0 or fs_out <= 0:
+        raise ValueError("sample rates must be positive")
+    frac = Fraction(fs_out / (speed * fs_in)).limit_denominator(2048)
     return max(1, frac.numerator), max(1, frac.denominator)
 
 
@@ -118,7 +120,22 @@ def _moving_average(a: np.ndarray, win: int) -> np.ndarray:
     win = max(1, int(win))
     if win <= 1 or a.size == 0:
         return a
-    return np.convolve(a, np.ones(win) / win, mode="same")
+
+    arr = np.asarray(a, dtype=np.float64)
+    n = arr.size
+    win = min(win, n)
+
+    # Pad at both ends to match mode="same" centering
+    left_pad = win // 2
+    right_pad = win - 1 - left_pad
+    padded = np.pad(arr, (left_pad, right_pad), mode="edge")
+
+    csum = np.empty(padded.size + 1, dtype=np.float64)
+    csum[0] = 0.0
+    np.cumsum(padded, out=csum[1:])
+
+    out = (csum[win:] - csum[:-win]) / float(win)
+    return out.astype(a.dtype, copy=False) if np.iscomplexobj(a) is False else out
 
 
 def _normalise_control(p: np.ndarray, fs_out: int,
@@ -133,23 +150,36 @@ def _normalise_control(p: np.ndarray, fs_out: int,
         ctrl = np.clip((p - lo) / (hi - lo), 0.0, 1.0)
     ctrl = np.clip(ctrl, 0.0, 1.0)
     # audio-rate smoothing so the pitch glides instead of stepping
+    print("[_normalise_control] STARTING MOVING AVERAGE")
     return np.clip(_moving_average(ctrl, max(3, int(smooth_s * fs_out))), 0.0, 1.0)
 
 
 # --------------------------------------------------------------------------
 # layer 1: audification of the two selected channels
 # --------------------------------------------------------------------------
+MAX_AUDIFY_STEREO_FLOATS = 250_000_000  # ~1.86 GiB in float64; ~0.93 GiB in float32
+
 def audify(left: np.ndarray, right: np.ndarray, fs_in: float, fs_out: int,
            speed: float) -> np.ndarray:
     """left -> L, right -> R; DC removed, resampled, joint peak norm."""
     n = min(len(left), len(right))
     if n == 0:
         raise ValueError("the selected channels hold no samples")
+
+    up, down = _poly_ratio(fs_in, fs_out, speed)
+    expected_out_samples = (n * up + down - 1) // down
+    if expected_out_samples * 2 > MAX_AUDIFY_STEREO_FLOATS:
+        est_gib = (expected_out_samples * 2 * 8) / (1024 ** 3)
+        raise MemoryError(
+            f"audify output would require ~{est_gib:.1f} GiB for {expected_out_samples:,} "
+            f"stereo samples (n={n:,}, fs_in={fs_in:g} Hz, fs_out={fs_out} Hz, speed={speed:g}). "
+            f"Increase 'speed' or slice a shorter segment."
+        )
     stereo = np.column_stack([left[:n], right[:n]]).astype(np.float64)
     stereo -= stereo.mean(axis=0, keepdims=True)          # remove DC / gravity offset
 
-    up, down = _poly_ratio(fs_in, fs_out, speed)
     out = resample_poly(stereo, up, down, axis=0)
+    del stereo
 
     peak = float(np.max(np.abs(out))) if out.size else 0.0
     if peak > 0:
@@ -265,7 +295,6 @@ def drone_strauss(ctrl: np.ndarray, fs: int, duration_s: float,
         map_lims={"pitch_shift": (0.0, 1.0)},
         param_lims={"pitch_shift": (0.0, span_semitones)},
     )
-
     score = Score([[STRAUSS_NOTE]], duration_s)
     synth = Synthesizer(params=None, samprate=fs)
     synth.load_preset(STRAUSS_PRESET)
@@ -323,6 +352,17 @@ def _resolve_channel(rec: Recording, name: str, role: str) -> str:
         f"Available channels: {list(rec.channels)}"
     )
 
+def _resolve_power_channel(rec: Recording) -> str | None:
+    layout = getattr(rec, "layout", None)
+    if layout == "timestamped":
+        if "Current - Spindle L1" in rec.channels:
+            return "Current - Spindle L1"
+        return next((k for k in rec.channels if "Spindle L1" in k), None)
+    if rec.power_channel and rec.power_channel in rec.channels:
+        return rec.power_channel
+    if "Vatimetro" in rec.channels:
+        return "Vatimetro"
+    return None
 
 def sonify_recording(rec: Recording, settings: SonifySettings | None = None) -> SonifyResult:
     settings = settings or SonifySettings()
@@ -333,13 +373,14 @@ def sonify_recording(rec: Recording, settings: SonifySettings | None = None) -> 
 
     # ---- drone source ----------------------------------------------------
     mode = settings.drone_source
-    if mode not in DRONE_SOURCES:
-        raise ValueError(f"unknown drone source '{mode}' (use {', '.join(DRONE_SOURCES)})")
+    power_ch = _resolve_power_channel(rec)
+
     if mode == "auto":
-        mode = "power" if rec.power_channel else "envelope"
-    if mode == "power" and not rec.power_channel:
+        mode = "power" if power_ch else "envelope"
+    if mode == "power" and not power_ch:
         raise ValueError(
-            "drone source 'power' requested, but this file has no Vatimetro column. "
+            "drone source 'power' requested, but no power/current channel was found "
+            f"in rec.channels ({list(rec.channels.keys())}). "
             "Use drone_source='envelope' or 'off'."
         )
 
@@ -352,9 +393,9 @@ def sonify_recording(rec: Recording, settings: SonifySettings | None = None) -> 
                        np.zeros_like(vib), "off", "off", "drone off", notes)
 
     if mode == "power":
-        ctrl = power_control(rec.channels[rec.power_channel], rec.fs,
+        ctrl = power_control(rec.channels[power_ch], rec.fs,
                              settings.out_sr, settings.speed)
-        label = f"{rec.power_channel} (spindle power)"
+        label = f"{power_ch} (spindle power / current)"
     else:
         ctrl = envelope_control([rec.channels[left_name], rec.channels[right_name]],
                                 rec.fs, settings.out_sr, settings.speed,

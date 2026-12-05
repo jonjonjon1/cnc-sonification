@@ -25,16 +25,17 @@ from typing import Any
 import json
 import re
 import traceback
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from time import time
 
 import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
-
-from .config import SCHEMA
+import pyarrow.compute as pc
 
 MAX_SEGMENTS = 2000   # above this, samples-layout segmentation falls back to grouping
 
@@ -139,7 +140,7 @@ def _is_missing(value: Any) -> bool:
         return False
 
 
-def _looks_like_id(name: str, schema: dict = SCHEMA) -> bool:
+def _looks_like_id(name: str, schema: dict) -> bool:
     low = name.strip().lower()
     for token in schema.get("id_name_tokens", []):
         if low == token or low.endswith("_" + token) or low.startswith(token + "_") \
@@ -148,7 +149,7 @@ def _looks_like_id(name: str, schema: dict = SCHEMA) -> bool:
     return False
 
 
-def _parse_flag(value: Any, schema: dict = SCHEMA) -> bool | None:
+def _parse_flag(value: Any, schema: dict) -> bool | None:
     """Best-effort bool from bool / 0-1 / "OK"-"break"-style values.
 
     Returns ``None`` when the encoding is not recognised; the caller then shows
@@ -168,7 +169,7 @@ def _parse_flag(value: Any, schema: dict = SCHEMA) -> bool | None:
     return None
 
 
-def _file_metadata(pf: pq.ParquetFile, schema: dict = SCHEMA) -> dict[str, Any]:
+def _file_metadata(pf: pq.ParquetFile, schema: dict) -> dict[str, Any]:
     """Decode the JSON blob stored in the parquet file-level metadata."""
     raw = (pf.metadata.metadata or {}).get(schema["metadata_json_key"].encode())
     if not raw:
@@ -237,7 +238,7 @@ def _axis_rank(name: str) -> tuple[int, str]:
     return 9, low
 
 
-def default_channels(accel: list[str], schema: dict = SCHEMA) -> tuple[str, str]:
+def default_channels(accel: list[str], schema: dict) -> tuple[str, str]:
     """Pick the default left/right pair out of the detected accelerometer channels.
 
     Priority: the configured pairs (``AcelX``/``AcelY``, then
@@ -325,6 +326,13 @@ class Recording:
     default_left: str = ""
     default_right: str = ""
     warnings: list[str] = field(default_factory=list)
+    # Timestamp-aware datasets retain the original independent time axes.
+    # ``channels`` remains aligned to the accelerometer timeline for the
+    # existing sonification API; ``raw_channels`` preserves native samples.
+    channel_times: dict[str, np.ndarray] = field(default_factory=dict)
+    channel_fs: dict[str, float] = field(default_factory=dict)
+    raw_channels: dict[str, np.ndarray] = field(default_factory=dict)
+    timestamps: np.ndarray | None = None
 
     @property
     def left(self) -> np.ndarray:
@@ -380,7 +388,18 @@ class ParquetSource:
 
     def __init__(self, path: str | Path, schema: dict | None = None):
         self.path = Path(path)
-        self.schema = schema or SCHEMA
+        self.schema = dict(schema)
+        # Defaults for the independent-clock parquet format. Existing SCHEMA
+        # files need not be edited just to gain automatic detection.
+        self.schema.setdefault("timestamp_columns", {
+            "accel": "Timestamps - Acc",
+            "current": "Timestamps - Current",
+        })
+        self.schema.setdefault("source_column", "source_file")
+        self.schema.setdefault("channel_groups", {
+            "accel": {"name_tokens": ["Accelerometer"]},
+            "current": {"name_tokens": ["Current"]},
+        })
         self.warnings: list[str] = []
         self._infos: list[RecordingInfo] | None = None
         self._segments: list[tuple[int, int]] | None = None
@@ -418,9 +437,12 @@ class ParquetSource:
             if _is_list_type(f.type) and f.name in self._sample_df.columns
         }
         self.layout = self._detect_layout(list_types)
+        self.timestamp_columns = self.schema.get("timestamp_columns", {
+            "accel": "Timestamps - Acc",
+            "current": "Timestamps - Current",
+        })
         self.channels = self._detect_channels()
-        token = self.schema.get("accel_token", "Acel").lower()
-        accel = [c for c in self.channels if token in c.lower()]
+        accel = self._accelerometer_channels()
         if not accel:
             if self.channels:
                 accel = list(self.channels)
@@ -558,70 +580,126 @@ class ParquetSource:
 
     # -- detection ---------------------------------------------------------
     def _detect_layout(self, list_types: set[str]) -> str:
-        meta = set(self.schema["metadata_columns"])
-        has_arrays = False
-        for name in self.columns:
-            if name in meta:
-                continue
-            if (
-                name in list_types
-                and len(self._sample_df) > 0
-                and _cell_length(self._sample_df[name].iloc[0]) > 1
-            ):
-                has_arrays = True
-                break
-        detected = "row" if has_arrays else "samples"
+        # The dual-clock format must be identified before ordinary scalar
+        # sample detection: timestamp columns are not signal channels.
+        ts_cfg = self.schema.get("timestamp_columns", {
+            "accel": "Timestamps - Acc", "current": "Timestamps - Current"
+        })
+        ts_names = set(ts_cfg.values()) if isinstance(ts_cfg, dict) else set()
+        if ts_names and ts_names.issubset(set(self.columns)):
+            return "timestamped"
 
+        meta = set(self.schema.get("metadata_columns", []))
+        has_arrays = any(
+            name in list_types and len(self._sample_df) > 0
+            and _cell_length(self._sample_df[name].iloc[0]) > 1
+            for name in self.columns if name not in meta
+        )
+        detected = "row" if has_arrays else "samples"
         forced = self.schema.get("layout", "auto")
         if forced in ("row", "samples") and forced != detected:
             self.warnings.append(
-                f"SCHEMA['layout'] says '{forced}' but the file looks like the "
-                f"'{detected}' layout; using '{detected}'"
+                f"SCHEMA layout '{forced}' conflicts with detected '{detected}'; "
+                f"using detected layout"
             )
-            return detected
-        if forced not in ("row", "samples", "auto"):
-            raise SchemaError(f"Unknown layout '{forced}' (use 'auto', 'row' or 'samples')")
+        elif forced not in ("auto", "row", "samples", "timestamped"):
+            raise SchemaError(f"Unknown layout {forced!r}")
         return detected
 
+    def _accelerometer_channels(self) -> list[str]:
+        token = str(self.schema.get("accel_token", "Acel")).lower()
+        group_cfg = self.schema.get("channel_groups", {})
+        accel_tokens = group_cfg.get("accel", {}).get("name_tokens", [])
+        if self.layout == "timestamped" and accel_tokens:
+            return [c for c in self.channels
+                    if any(t.lower() in c.lower() for t in accel_tokens)]
+        return [c for c in self.channels if token in c.lower()]
+
+    def _current_channels(self) -> list[str]:
+        group_cfg = self.schema.get("channel_groups", {})
+        tokens = group_cfg.get("current", {}).get("name_tokens", ["Current"])
+        return [c for c in self.channels
+                if any(str(t).lower() in c.lower() for t in tokens)]
+
     def _detect_channels(self) -> list[str]:
-        meta = set(self.schema["metadata_columns"])
+        meta = set(self.schema.get("metadata_columns", []))
+        ts_cfg = self.schema.get("timestamp_columns", {})
+        timestamp_names = set(ts_cfg.values()) if isinstance(ts_cfg, dict) else set()
+        source_col = self.schema.get("source_column", "source_file")
         found: list[str] = []
+        group_cfg = self.schema.get("channel_groups", {
+            "accel": {"name_tokens": ["Accelerometer"]},
+            "current": {"name_tokens": ["Current"]},
+        })
+        group_tokens = [str(t).lower() for group in group_cfg.values()
+                        for t in group.get("name_tokens", [])]
         for name in self.columns:
-            if name in meta or _looks_like_id(name, self.schema):
+            if (name in meta or name in timestamp_names or name == source_col
+                    or _looks_like_id(name, self.schema)):
                 continue
             col = self._sample_df[name]
             if self.layout == "row":
-                if len(col) == 0:
-                    continue
-                if _cell_length(col.iloc[0]) > 1:
+                if len(col) and _cell_length(col.iloc[0]) > 1:
                     found.append(name)
-                elif not _is_missing(col.iloc[0]):
-                    self.warnings.append(
-                        f"column '{name}' holds one scalar per recording; "
-                        f"treated as metadata, not as a channel"
-                    )
-            else:
-                if not pd.api.types.is_numeric_dtype(col):
-                    self.warnings.append(
-                        f"column '{name}' is not numeric; treated as metadata, not as a channel"
-                    )
-                    continue
-                if col.nunique(dropna=True) > 1 and len(col) > 1:
+                continue
+            if not pd.api.types.is_numeric_dtype(col):
+                continue
+            if self.layout == "timestamped":
+                # Names are the channel declaration in this format. Do not
+                # discard a channel merely because its first probe is sparse
+                # or constant over the initial 2,048 rows.
+                if any(t in name.lower() for t in group_tokens):
                     found.append(name)
-                elif len(col) > 1:
-                    self.warnings.append(
-                        f"column '{name}' is constant; treated as metadata, not as a channel"
-                    )
+                continue
+            if col.nunique(dropna=True) > 1 and len(col) > 1:
+                found.append(name)
         return found
 
     def _file_fs(self) -> float:
+        sample_df = getattr(self, "_sample_df", None)
+
+        if self.layout == "timestamped":
+            accel_ts_col = self.timestamp_columns.get("accel")
+            if sample_df is not None and accel_ts_col in sample_df:
+                vals = (
+                    pd.to_numeric(sample_df[accel_ts_col], errors="coerce")
+                    .dropna()
+                    .to_numpy()
+                )
+                if len(vals) > 1:
+                    dt = np.diff(vals)
+                    dt = dt[np.isfinite(dt) & (dt > 0)]
+                    if len(dt):
+                        return float(1.0 / np.median(dt))
+            elif accel_ts_col and accel_ts_col in self.file_columns:
+                pf = self._open_pf()
+                if pf.metadata.num_rows > 0:
+                    batch = next(
+                        pf.iter_batches(batch_size=2_048, columns=[accel_ts_col]),
+                        None,
+                    )
+                    if batch is not None and batch.num_rows > 1:
+                        vals = (
+                            pd.to_numeric(
+                                batch.column(0).to_pylist(), errors="coerce"
+                            )
+                        )
+                        vals_arr = np.asarray(vals, dtype=float)
+                        vals_arr = vals_arr[np.isfinite(vals_arr)]
+                        if len(vals_arr) > 1:
+                            dt = np.diff(vals_arr)
+                            dt = dt[np.isfinite(dt) & (dt > 0)]
+                            if len(dt):
+                                return float(1.0 / np.median(dt))
+                    del batch
+
         fs_col = self.schema.get("fs_column")
         fs_meta_key = self.schema.get("fs_metadata_key")
         default_fs = float(self.schema["default_fs"])
 
-        # 1. Check the initial sample first (already in memory during __init__)
-        if hasattr(self, "_sample_df") and len(self._sample_df) > 0:
-            first_row = self._sample_df.iloc[0]
+        # 1. Check the initial sample first (only available during __init__)
+        if sample_df is not None and len(sample_df) > 0:
+            first_row = sample_df.iloc[0]
             meta = self._meta_from_row(first_row)
             if self._has_fs(meta):
                 fs = self._fs_from(meta)
@@ -673,6 +751,14 @@ class ParquetSource:
         n = pf.metadata.num_rows
         if self.layout == "row" or n == 0:
             self._segments = [(i, i + 1) for i in range(n)]
+            return self._segments
+
+        if self.layout == "timestamped":
+            source_col = self.schema.get("source_column", "source_file")
+            ranges = self.source_file_row_indices(source_col=source_col)
+            # Preserve contiguous runs even if a source name appears again later.
+            self._segments = [r for runs in ranges.values() for r in runs]
+            self._segments.sort(key=lambda pair: pair[0])
             return self._segments
 
         seg_cols = self.schema.get("segment_columns")
@@ -748,8 +834,10 @@ class ParquetSource:
 
     def _meta_from_row(self, row: pd.Series) -> dict[str, Any]:
         meta: dict[str, Any] = {}
+        ignored = set(self.timestamp_columns.values()) if hasattr(self, "timestamp_columns") else set()
+        ignored.add(self.schema.get("source_column", "source_file"))
         for col in self.columns:
-            if col in self.channels or col not in row.index:
+            if col in self.channels or col in ignored or col not in row.index:
                 continue
             meta[col] = _as_python(row[col]) if not _is_missing(row[col]) else None
         for key, value in self._file_meta.items():
@@ -762,6 +850,63 @@ class ParquetSource:
     def _slice_channels_from_df(self, sub: pd.DataFrame) -> dict[str, np.ndarray]:
         return {c: sub[c].to_numpy(dtype=float, copy=True) for c in self.channels}
 
+    def _row_channel_lengths_for_starts(
+        self,
+        pf: pq.ParquetFile,
+        starts: list[int],
+    ) -> dict[int, list[int]]:
+        """Read per-channel sample lengths at requested row indices via row groups."""
+        if not self.channels or not starts:
+            return {s: [0] * len(self.channels) for s in starts}
+
+        needed = sorted(set(starts))
+        lengths_by_start: dict[int, list[int]] = {}
+        rg_targets: dict[int, list[tuple[int, int]]] = {}
+        pos = 0
+        rg_start = 0
+
+        for rg_idx in range(pf.metadata.num_row_groups):
+            rg_rows = pf.metadata.row_group(rg_idx).num_rows
+            rg_end = rg_start + rg_rows
+
+            while pos < len(needed) and needed[pos] < rg_end:
+                target = needed[pos]
+                if target >= rg_start:
+                    rg_targets.setdefault(rg_idx, []).append((target, target - rg_start))
+                pos += 1
+
+            rg_start = rg_end
+            if pos >= len(needed):
+                break
+
+        for rg_idx, items in rg_targets.items():
+            tbl = pf.read_row_group(rg_idx, columns=self.channels)
+            pa_cols = [tbl.column(i) for i in range(tbl.num_columns)]
+
+            for target, local_idx in items:
+                row_lengths: list[int] = []
+                for col in pa_cols:
+                    val = col[local_idx]
+                    if not val.is_valid:
+                        row_lengths.append(0)
+                    elif _is_list_type(val.type):
+                        row_lengths.append(len(val))
+                    else:
+                        py_val = val.as_py()
+                        if hasattr(py_val, "__len__") and not isinstance(py_val, (str, bytes)):
+                            row_lengths.append(len(py_val))
+                        else:
+                            row_lengths.append(1 if py_val is not None else 0)
+                lengths_by_start[target] = row_lengths
+
+            del pa_cols, tbl
+
+        fallback = [0] * len(self.channels)
+        n_ch = len(self.channels)
+        for target in needed:
+            lengths_by_start.setdefault(target, [0] * n_ch)
+        return lengths_by_start
+
     def infos(self) -> list[RecordingInfo]:
         """Describe every recording in the file (no full arrays are kept)."""
         if self._infos is not None:
@@ -773,59 +918,77 @@ class ParquetSource:
             self._infos = []
             return self._infos
 
-        meta_cols = [c for c in self.columns if c not in self.channels]
-        start_to_indices: dict[int, list[int]] = {}
-        for idx, (start, _) in enumerate(segs):
-            start_to_indices.setdefault(start, []).append(idx)
-
-        needed_starts = sorted(start_to_indices.keys())
-        next_pos = 0
+        # Build meta_cols from only the columns needed for metadata/labels/variables
+        desired_meta = {
+            self.schema.get("source_column", "source_file"),
+            self.schema.get("defect_column", "defective"),
+            *(self.schema.get("variable_columns") or []),
+            *(self.schema.get("meta_columns") or []),
+        }
+        meta_cols = [
+            c for c in self.columns
+            if c not in self.channels and c in desired_meta
+        ]
+        # Fallback if schema doesn't declare explicit metadata names
+        if not meta_cols:
+            meta_cols = [c for c in self.columns if c not in self.channels]
+        needed_starts = sorted({start for start, _ in segs})
         meta_by_start: dict[int, dict[str, Any]] = {}
 
-        if meta_cols and next_pos < len(needed_starts):
-            cursor = 0
-            for batch in pf.iter_batches(batch_size=50_000, columns=meta_cols):
-                b_start = cursor
-                b_end = cursor + batch.num_rows
-                cursor = b_end
+        if meta_cols and needed_starts:
+            rg_targets: dict[int, list[tuple[int, int]]] = {}
+            pos = 0
+            rg_start = 0
 
-                while next_pos < len(needed_starts) and needed_starts[next_pos] < b_end:
-                    target = needed_starts[next_pos]
-                    if target >= b_start:
-                        row_df, _ = _read_frame(
-                            pa.Table.from_batches([batch.slice(target - b_start, 1)])
-                        )
-                        row = row_df.iloc[0] if len(row_df) > 0 else pd.Series(dtype=object)
-                        meta_by_start[target] = self._meta_from_row(row)
-                        del row_df
-                    next_pos += 1
+            for rg_idx in range(pf.metadata.num_row_groups):
+                rg_rows = pf.metadata.row_group(rg_idx).num_rows
+                rg_end = rg_start + rg_rows
 
-                del batch
-                if next_pos >= len(needed_starts):
+                while pos < len(needed_starts) and needed_starts[pos] < rg_end:
+                    target = needed_starts[pos]
+                    if target >= rg_start:
+                        rg_targets.setdefault(rg_idx, []).append((target, target - rg_start))
+                    pos += 1
+
+                rg_start = rg_end
+                if pos >= len(needed_starts):
                     break
 
-        # Any start offset without meta_cols still gets file-level metadata
+            for rg_idx, items in rg_targets.items():
+                tbl = pf.read_row_group(rg_idx, columns=meta_cols)
+                col_names = tbl.schema.names
+                pa_cols = [tbl.column(i) for i in range(len(col_names))]
+
+                for target, local_idx in items:
+                    row_dict = {
+                        name: pa_cols[col_idx][local_idx].as_py()
+                        for col_idx, name in enumerate(col_names)
+                    }
+                    meta_by_start[target] = self._meta_from_row(pd.Series(row_dict))
+
+                del pa_cols, tbl
+
+        empty_row = pd.Series(dtype=object)
         for target in needed_starts:
             if target not in meta_by_start:
-                meta_by_start[target] = self._meta_from_row(pd.Series(dtype=object))
+                meta_by_start[target] = self._meta_from_row(empty_row)
+
+        lengths_by_start: dict[int, list[int]] = {}
+        if self.layout == "row":
+            lengths_by_start = self._row_channel_lengths_for_starts(pf, needed_starts)
 
         out: list[RecordingInfo] = []
+        ts_default_fs = float(self.schema.get("accel_fs", 25000.0))
         for i, (start, end) in enumerate(segs):
             meta = meta_by_start[start]
             if self.layout == "row":
-                row_df = self._read_row_range(pf, start, start + 1, columns=self.channels)
-                row = row_df.iloc[0] if len(row_df) > 0 else pd.Series(dtype=object)
-                lengths = [
-                    len(_to_array(row[c])) if c in row.index else 0
-                    for c in self.channels
-                ]
-                del row_df
+                lengths = lengths_by_start.get(start, [0] * len(self.channels))
             else:
                 lengths = [end - start] * len(self.channels)
 
             non_empty = [x for x in lengths if x]
             n = min(non_empty) if non_empty else (end - start)
-            fs = self._fs_from(meta)
+            fs = (getattr(self, "fs", None) or ts_default_fs) if self.layout == "timestamped" else self._fs_from(meta)
             out.append(
                 RecordingInfo(
                     index=i,
@@ -883,6 +1046,169 @@ class ParquetSource:
             if k not in skip and k not in self.channels and not _is_missing(v)
         }
 
+    def _finalize_recording(
+        self, index: int, channels: dict[str, np.ndarray], meta: dict[str, Any],
+        notes: list[str], extra_variables: dict[str, Any] | None = None,
+        channel_times: dict[str, np.ndarray] | None = None,
+        channel_fs: dict[str, float] | None = None,
+        raw_channels: dict[str, np.ndarray] | None = None,
+        timestamps: np.ndarray | None = None,
+    ) -> Recording:
+        accel = self._accelerometer_channels()
+        if not accel:
+            accel = [c for c in channels if c in channels]
+        left, right = default_channels([c for c in accel if c in channels], self.schema)
+        defect_raw = _as_python(self._defect_raw(meta))
+        defective = _parse_flag(defect_raw, self.schema)
+        variables = self._variables(meta)
+        if extra_variables:
+            variables.update(extra_variables)
+        return Recording(
+            path=str(self.path), index=index, fs=float((channel_fs or {}).get("accel", self._fs_from(meta))),
+            channels=channels, accel_channels=[c for c in accel if c in channels],
+            power_channel=self.power_channel if self.power_channel in channels else None,
+            defective=defective, defective_raw=defect_raw, variables=variables,
+            layout=self.layout, default_left=left, default_right=right,
+            warnings=notes, channel_times=channel_times or {},
+            channel_fs=channel_fs or {}, raw_channels=raw_channels or {},
+            timestamps=timestamps,
+        )
+
+    @staticmethod
+    def _estimate_fs(times: np.ndarray, fallback: float) -> float:
+        if len(times) < 2:
+            return float(fallback)
+        delta = np.diff(times.astype(float))
+        delta = delta[np.isfinite(delta) & (delta > 0)]
+        return float(1.0 / np.median(delta)) if len(delta) else float(fallback)
+
+    def _load_timestamped_ranges(
+        self, ranges: list[tuple[int, int]], index: int, batch_size: int = 50_000,
+        extra_variables: dict[str, Any] | None = None,
+    ) -> Recording:
+        """Load independent timestamp groups without confusing their row clocks.
+
+        Current samples are sparse on the accelerometer row grid. Their native
+        timestamps are selected with the same non-null mask as their values.
+        For compatibility with the existing sonifier, each non-accelerometer
+        channel is interpolated onto the accelerometer time grid; its native
+        samples and times remain available on Recording.raw_channels and
+        Recording.channel_times.
+        """
+        ts_acc_col = self.timestamp_columns["accel"]
+        ts_cur_col = self.timestamp_columns["current"]
+        columns = [ts_acc_col, ts_cur_col, *self.channels]
+        columns = [c for c in dict.fromkeys(columns) if c in self.file_columns]
+        pf = self._open_pf()
+        acc_t_parts: list[np.ndarray] = []
+        cur_t_parts: list[np.ndarray] = []
+        values: dict[str, list[np.ndarray]] = {c: [] for c in self.channels}
+        for start, end in ranges:
+            for _, frame in self._iter_row_range(
+                pf, start, end, columns=columns, batch_size=batch_size
+            ):
+                at = pd.to_numeric(frame[ts_acc_col], errors="coerce").to_numpy(float)
+                ct = pd.to_numeric(frame[ts_cur_col], errors="coerce").to_numpy(float)
+                acc_t_parts.append(at)
+                cur_t_parts.append(ct)
+                for c in self.channels:
+                    values[c].append(pd.to_numeric(frame[c], errors="coerce").to_numpy(float))
+                del frame
+
+        acc_t = np.concatenate(acc_t_parts) if acc_t_parts else np.empty(0)
+        cur_t = np.concatenate(cur_t_parts) if cur_t_parts else np.empty(0)
+        raw: dict[str, np.ndarray] = {}
+        native_times: dict[str, np.ndarray] = {}
+        group_cfg = self.schema.get("channel_groups", {})
+        accel_tokens = group_cfg.get("accel", {}).get("name_tokens", [self.schema.get("accel_token", "Acel")])
+        current_tokens = group_cfg.get("current", {}).get("name_tokens", ["Current"])
+        accel_names = [c for c in self.channels if any(str(t).lower() in c.lower() for t in accel_tokens)]
+        current_names = [c for c in self.channels if any(str(t).lower() in c.lower() for t in current_tokens)]
+        channels: dict[str, np.ndarray] = {}
+        channel_fs: dict[str, float] = {}
+
+        accel_fs_default = float(self.schema.get("accel_fs", 25000.0))
+        current_fs_default = float(self.schema.get("current_fs", 500.0))
+        fallback_fs = getattr(self, "fs", None) or self._file_fs()
+
+        # Each signal is filtered independently; null current rows are not
+        # converted to zeros and are never assigned accelerometer timestamps.
+        for c in self.channels:
+            arr = np.concatenate(values[c]) if values[c] else np.empty(0, dtype=float)
+            is_acc = c in accel_names
+            is_cur = c in current_names
+            t = acc_t if is_acc else cur_t
+            mask = np.isfinite(t) & np.isfinite(arr)
+            t_native = t[mask]
+            v_native = arr[mask]
+            if len(t_native):
+                order = np.argsort(t_native, kind="stable")
+                t_native, v_native = t_native[order], v_native[order]
+                # np.interp requires increasing x; collapse duplicate times.
+                unique_t, unique_idx = np.unique(t_native, return_index=True)
+                t_native, v_native = unique_t, v_native[unique_idx]
+            raw[c] = v_native
+            native_times[c] = t_native
+
+            if is_acc:
+                channel_fs[c] = accel_fs_default
+                channels[c] = v_native.copy()
+            elif is_cur:
+                channel_fs[c] = current_fs_default
+                if len(acc_t) and len(t_native) >= 2:
+                    target = acc_t[np.isfinite(acc_t)]
+                    channels[c] = np.interp(target, t_native, v_native, left=v_native[0], right=v_native[-1])
+                elif len(acc_t):
+                    channels[c] = np.zeros(int(np.isfinite(acc_t).sum()), dtype=float)
+                    notes_msg = f"{c}: fewer than two valid native samples; aligned channel filled with zeros"
+                    self.warnings.append(notes_msg)
+                else:
+                    channels[c] = v_native.copy()
+            else:
+                channel_fs[c] = self._estimate_fs(t_native, fallback_fs)
+                channels[c] = v_native.copy()
+
+        accel_t = acc_t[np.isfinite(acc_t)]
+        if not accel_names:
+            raise SchemaError("timestamped file has no accelerometer channels matching configured name tokens")
+        channel_fs["accel"] = accel_fs_default
+
+        meta_cols = [
+            c for c in self.columns
+            if c not in self.channels and c not in {ts_acc_col, ts_cur_col}
+        ]
+        first_start = ranges[0][0]
+        meta_row = pd.Series(dtype=object)
+        if meta_cols:
+            rg_start = 0
+            for rg_idx in range(pf.metadata.num_row_groups):
+                rg_rows = pf.metadata.row_group(rg_idx).num_rows
+                rg_end = rg_start + rg_rows
+                if first_start < rg_end:
+                    tbl = pf.read_row_group(rg_idx, columns=meta_cols)
+                    local_idx = first_start - rg_start
+                    row_dict = {
+                        name: tbl.column(i)[local_idx].as_py()
+                        for i, name in enumerate(tbl.schema.names)
+                    }
+                    meta_row = pd.Series(row_dict)
+                    del tbl
+                    break
+                rg_start = rg_end
+
+        meta = self._meta_from_row(meta_row)
+        source_col = self.schema.get("source_column", "source_file")
+        if extra_variables is None and source_col in meta_row.index:
+            source_value = _as_python(meta_row[source_col])
+            if source_value is not None:
+                extra_variables = {source_col: source_value}
+        notes = list(self.warnings)
+        return self._finalize_recording(
+            index=index, channels=channels, meta=meta, notes=notes,
+            extra_variables=extra_variables, channel_times=native_times,
+            channel_fs=channel_fs, raw_channels=raw, timestamps=accel_t,
+        )
+
     # -- one recording -----------------------------------------------------
     def load(self, index: int = 0) -> Recording:
         """Load recording ``index`` (0-based, as shown in the selector)."""
@@ -896,6 +1222,8 @@ class ParquetSource:
             )
         notes = list(self.warnings)
         start, end = segments[index]
+        if self.layout == "timestamped":
+            return self._load_timestamped_ranges([(start, end)], index=index)
         pf = self._open_pf()
         meta_cols = [c for c in self.columns if c not in self.channels]
 
@@ -942,21 +1270,258 @@ class ParquetSource:
             empty = [c for c, n in lengths.items() if n == 0]
             notes.append(f"channel(s) {empty} hold no samples in this recording")
 
-        return Recording(
-            path=str(self.path),
+        return self._finalize_recording(
             index=index,
-            fs=fs,
             channels=channels,
-            accel_channels=list(self.accel_channels),
-            power_channel=self.power_channel,
-            defective=defective,
-            defective_raw=defect_raw,
-            variables=self._variables(meta),
-            layout=self.layout,
-            default_left=self.default_left,
-            default_right=self.default_right,
-            warnings=notes,
+            meta=meta,
+            notes=notes,
         )
+    
+    @staticmethod
+    def _get_process_rss_mb() -> float:
+        """Return process RSS memory in MiB (current RSS via psutil/Linux proc, or peak on Unix/Windows)."""
+        try:
+            import psutil  # type: ignore
+
+            return float(psutil.Process().memory_info().rss) / (1024**2)
+        except Exception:
+            pass
+
+        # Current RSS on Linux via /proc/self/status (VmRSS in kB)
+        try:
+            with open("/proc/self/status", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("VmRSS:"):
+                        kb = float(line.split()[1])
+                        return kb / 1024.0
+        except OSError:
+            pass
+
+        # Fallback via resource.getrusage (note: ru_maxrss is peak RSS)
+        try:
+            import resource
+
+            rss = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+            if sys.platform == "darwin":
+                return rss / (1024**2)
+            return rss / 1024.0
+        except Exception:
+            pass
+
+        # Windows stdlib fallback via GetProcessMemoryInfo (WorkingSetSize = current RSS)
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                    _fields_ = [
+                        ("cb", wintypes.DWORD),
+                        ("PageFaultCount", wintypes.DWORD),
+                        ("PeakWorkingSetSize", ctypes.c_size_t),
+                        ("WorkingSetSize", ctypes.c_size_t),
+                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                        ("PagefileUsage", ctypes.c_size_t),
+                        ("PeakPagefileUsage", ctypes.c_size_t),
+                    ]
+
+                counters = PROCESS_MEMORY_COUNTERS()
+                counters.cb = ctypes.sizeof(counters)
+                handle = ctypes.windll.kernel32.GetCurrentProcess()
+                if ctypes.windll.psapi.GetProcessMemoryInfo(
+                    handle, ctypes.byref(counters), counters.cb
+                ):
+                    return float(counters.WorkingSetSize) / (1024**2)
+            except Exception:
+                pass
+
+        return float("nan")
+
+    def source_file_row_indices(
+        self,
+        source_col: str | None = None,
+        batch_size: int = 500_000,
+        log_every: int = 10,
+        verbose: bool = False,
+    ) -> dict[str, list[tuple[int, int]]]:
+        col_name = source_col or self.schema.get("source_column", "source_file")
+        if col_name not in self.file_columns:
+            raise SchemaError(
+                f"{self.path.name}: source column '{col_name}' not found in {self.file_columns}"
+            )
+
+        pf = self._open_pf()
+        ranges_by_source: dict[str, list[tuple[int, int]]] = {}
+        active_key: str | None = None
+        active_start: int = 0
+        cursor = 0
+        batch_idx = 0
+
+        for batch in pf.iter_batches(batch_size=batch_size, columns=[col_name]):
+            n_rows = batch.num_rows
+            if n_rows == 0:
+                del batch
+                continue
+
+            arr = batch.column(0)
+            # Cast to string, replace nulls with "<NULL>", and dictionary-encode
+            str_arr = pc.fill_null(pc.cast(arr, pa.string(), safe=False), "<NULL>")
+            encoded = str_arr.dictionary_encode()
+
+            # Match pd.factorize types/behavior if downstream code expects numpy arrays
+            codes = encoded.indices.to_numpy(zero_copy_only=False)
+            uniques = encoded.dictionary.to_numpy(zero_copy_only=False)
+
+            # Find indices where adjacent elements within this batch differ
+            if len(codes) > 1:
+                change_idx = np.flatnonzero(codes[1:] != codes[:-1]) + 1
+                run_starts = np.concatenate([[0], change_idx])
+                run_ends = np.append(change_idx, n_rows)
+            else:
+                run_starts = np.array([0], dtype=int)
+                run_ends = np.array([n_rows], dtype=int)
+
+            for r_start, r_end in zip(run_starts.tolist(), run_ends.tolist()):
+                key = str(uniques[codes[r_start]])
+                g_start = cursor + r_start
+                g_end = cursor + r_end
+                if active_key is None:
+                    active_key = key
+                    active_start = g_start
+                elif key != active_key:
+                    ranges_by_source.setdefault(active_key, []).append(
+                        (active_start, cursor + r_start)
+                    )
+                    active_key = key
+                    active_start = g_start
+                # If key == active_key, extend the current contiguous range
+                _ = g_end  # active_start stays at the start of the active run
+
+            cursor += n_rows
+            batch_idx += 1
+            if verbose and batch_idx % max(1, log_every) == 0:
+                print(
+                    f"batch {batch_idx:>4} | rows={n_rows:>7,} (cum={cursor:>9,}) | "
+                    f"rss={self._get_process_rss_mb():>8.2f} MiB | "
+                    f"unique_sources={len(ranges_by_source)}"
+                )
+            del arr, str_arr, encoded, codes, uniques, batch
+
+        if active_key is not None and cursor > active_start:
+            ranges_by_source.setdefault(active_key, []).append((active_start, cursor))
+
+        return ranges_by_source
+    
+    def source_file_row_indices(
+        self,
+        source_col: str | None = None,
+        batch_size: int = 1_000_000,
+        log_every: int = 20,
+        verbose: bool = False,
+    ) -> dict[str, list[tuple[int, int]]]:
+        col_name = source_col or self.schema.get("source_column", "source_file")
+        if col_name not in self.file_columns:
+            raise SchemaError(
+                f"{self.path.name}: source column '{col_name}' not found in {self.file_columns}"
+            )
+
+        pf = self._open_pf()
+        ranges_by_source: dict[str, list[tuple[int, int]]] = {}
+        active_key: str | None = None
+        active_start: int = 0
+        cursor = 0
+        step_idx = 0
+
+        col_idx = pf.schema_arrow.get_field_index(col_name)
+        num_rgs = pf.metadata.num_row_groups
+
+        def _consume_run(key: str, g_start: int, g_end: int) -> None:
+            nonlocal active_key, active_start
+            if g_end <= g_start:
+                return
+            if active_key is None:
+                active_key = key
+                active_start = g_start
+            elif key != active_key:
+                ranges_by_source.setdefault(active_key, []).append(
+                    (active_start, g_start)
+                )
+                active_key = key
+                active_start = g_start
+
+        for rg_idx in range(num_rgs):
+            rg_meta = pf.metadata.row_group(rg_idx)
+            rg_rows = rg_meta.num_rows
+            if rg_rows == 0:
+                continue
+
+            stats = rg_meta.column(col_idx).statistics if col_idx >= 0 else None
+
+            # Fast path: uniform row group across all rows in this row group
+            if (
+                stats is not None
+                and stats.has_min_max
+                and stats.min is not None
+                and stats.min == stats.max
+            ):
+                key = str(stats.min)
+                _consume_run(key, cursor, cursor + rg_rows)
+                cursor += rg_rows
+                step_idx += 1
+                if verbose and step_idx % max(1, log_every) == 0:
+                    print(
+                        f"rg/batch {step_idx:>4} (fast rg={rg_idx}) | rows={rg_rows:>9,} "
+                        f"(cum={cursor:>11,}) | unique_sources={len(ranges_by_source)}"
+                    )
+                continue
+
+            # Mixed or un-stat'd row group: scan only this row group in larger batches
+            for batch in pf.iter_batches(
+                batch_size=batch_size,
+                columns=[col_name],
+                row_groups=[rg_idx],
+            ):
+                n_rows = batch.num_rows
+                if n_rows == 0:
+                    del batch
+                    continue
+
+                arr = batch.column(0)
+                str_arr = pc.fill_null(pc.cast(arr, pa.string(), safe=False), "<NULL>")
+                encoded = str_arr.dictionary_encode()
+
+                codes = encoded.indices.to_numpy(zero_copy_only=False)
+                uniques = encoded.dictionary.to_numpy(zero_copy_only=False)
+
+                if len(codes) > 1:
+                    change_idx = np.flatnonzero(codes[1:] != codes[:-1]) + 1
+                    run_starts = np.concatenate([[0], change_idx])
+                    run_ends = np.append(change_idx, n_rows)
+                else:
+                    run_starts = np.array([0], dtype=int)
+                    run_ends = np.array([n_rows], dtype=int)
+
+                for r_start, r_end in zip(run_starts.tolist(), run_ends.tolist()):
+                    key = str(uniques[codes[r_start]])
+                    _consume_run(key, cursor + r_start, cursor + r_end)
+
+                cursor += n_rows
+                step_idx += 1
+                if verbose and step_idx % max(1, log_every) == 0:
+                    print(
+                        f"rg/batch {step_idx:>4} (rg={rg_idx}) | rows={n_rows:>9,} "
+                        f"(cum={cursor:>11,}) | rss={self._get_process_rss_mb():>8.2f} MiB | "
+                        f"unique_sources={len(ranges_by_source)}"
+                    )
+                del arr, str_arr, encoded, codes, uniques, batch
+
+        if active_key is not None and cursor > active_start:
+            ranges_by_source.setdefault(active_key, []).append((active_start, cursor))
+
+        return ranges_by_source
 
     # -- display -----------------------------------------------------------
     def describe(self) -> str:

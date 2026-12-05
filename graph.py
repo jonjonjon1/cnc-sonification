@@ -1,143 +1,219 @@
 #!/usr/bin/env python3
-
 from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import traceback
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-
-import argparse
-import traceback
-from pathlib import Path
-import matplotlib.pyplot as plt
 import numpy as np
 from scipy.signal import spectrogram
 
-from cnc_sonify.config import AUDIO_DEFAULTS
-from cnc_sonify.core import SonifySettings, SonifyResult, sonify_recording, write_wav
+from cnc_sonify.core import SonifySettings, sonify_recording, write_wav
 from cnc_sonify.loader import ParquetReadError, ParquetSource, SchemaError, Recording
 from cnc_sonify.paths import resolve_input, resolve_output
+from cnc_sonify.cli import add_audio_arguments
+from cnc_sonify.config import SCHEMA_TIMESTAMPED as SCHEMA
+
+
+def parse_args():
+    ap = argparse.ArgumentParser(
+        description="Sonify CNC accelerometer parquet recordings.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    ap.add_argument(
+        "input", type=Path, default=Path("data/ideko/processed"),
+        help="directory containing .parquet files",
+    )
+    ap.add_argument("-o", "--out", type=Path, default=None,
+                        help="write one WAV here (requires exactly one recording)")
+    ap.add_argument("--out-dir", type=Path, default=Path("output/ideko"),
+                        help="directory for per-recording WAVs and spectrograms")
+    ap.add_argument("--speeds", type=float, nargs="+", default=[2.0, 4.0],
+                        help="playback speeds to render")
+    ap.add_argument("--drone-sources", nargs="+", default=["auto", "off"],
+                        help="drone source modes to render")
+    add_audio_arguments(ap)
+    return ap.parse_args()
+
 
 def _fmt_vars(variables: dict, limit: int = 6) -> str:
     if not variables:
         return "-"
-    items = list(variables.items())[:limit]
-    return ", ".join(f"{k}={v}" for k, v in items)
+    return ", ".join(f"{key}={value}" for key, value in list(variables.items())[:limit])
 
-def sonify(src: ParquetSource, settings: SonifySettings, rec: Recording) -> SonifyResult:
 
+def sonify(src: ParquetSource, settings: SonifySettings, rec: Recording):
     print(f"  {src.describe()}")
-
     status = rec.status
-    print(f"  using row {rec.index} of {src.n_recordings - 1} "
-            f"(recording {rec.index + 1} of {src.n_recordings}) · "
-            f"tool={status}"
-            + (f" (break={rec.defective_raw!r})" if status == "unknown" else ""))
+    print(
+        f"  recording {rec.index + 1} of {src.n_recordings} · tool={status}"
+        + (f" (break={rec.defective_raw!r})" if status == "unknown" else "")
+    )
     print(f"  cutting variables: {_fmt_vars(rec.variables)}")
-
     try:
-        res = sonify_recording(rec, settings)
-    except ValueError as exc:
-        print(f"  [skip] {exc}")
+        return sonify_recording(rec, settings)
+    except (ValueError, RuntimeError) as exc:
+        print(f"  [skip] sonification failed: {exc}")
+        return None
 
-    return res
 
-# Copied from app.py
-
-def plot_audio(audio: np.ndarray, sr: int, y_max: int=12000):
-    """Waveform envelope (both channels) + spectrogram of the mix."""
+def plot_audio(
+    audio: np.ndarray,
+    sr: int,
+    orig_fs: float = 25000.0,
+    speed: float = 1.0,
+    clamp_to_nyquist: bool = False,
+):
     fig, ax = plt.subplots(figsize=(10.0, 7.5))
-    t = np.arange(len(audio)) / sr
+    mono = audio.mean(axis=1) if audio.ndim > 1 else audio
 
-    mono = audio.mean(axis=1)
-    f, tt, sxx = spectrogram(mono, fs=sr, nperseg=2048, noverlap=1536)
-    ax.pcolormesh(tt, f, 10 * np.log10(sxx + 1e-12), shading="auto",
-                   cmap="magma", vmin=-110, vmax=-30)
+    y_top = 0.5 * float(orig_fs) * float(speed)
+    if clamp_to_nyquist:
+        y_top = min(y_top, sr / 2.0)
+
+    if len(mono) >= 2:
+        nperseg = min(2048, len(mono))
+        noverlap = min(1536, max(0, nperseg - 1))
+        freq, times, power = spectrogram(
+            mono, fs=sr, nperseg=nperseg, noverlap=noverlap
+        )
+        ax.pcolormesh(
+            times, freq, 10 * np.log10(power + 1e-12),
+            shading="auto", cmap="magma", vmin=-110, vmax=-30,
+        )
+    else:
+        ax.text(
+            0.5, 0.5, "Too few samples for spectrogram",
+            ha="center", va="center", transform=ax.transAxes,
+        )
+
     ax.set_ylabel("frequency (Hz)")
     ax.set_xlabel("time (s)")
-    ax.set_ylim(0, min(y_max, sr / 2))
+    ax.set_ylim(0, y_top)
     ax.tick_params(labelsize=6)
-
     fig.tight_layout()
     return fig
 
 
-def path_iter(data_path: Path, out_dir: Path, settings: SonifySettings, y_max: int, is_debug: bool=False) -> None:
+def path_iter(
+    data_path: Path,
+    out_dir: Path,
+    settings: SonifySettings,
+    y_max: int,
+    is_debug: bool = False,
+    single_output: Path | None = None,
+) -> int:
     try:
-        src = ParquetSource(data_path)
+        src = ParquetSource(data_path, schema=SCHEMA)
     except ParquetReadError as exc:
         print(f"[skip] {exc.summary()}")
         if is_debug:
             print(exc.traceback_text)
-    except SchemaError as exc:
-        print(f"[skip] {data_path}\n       {exc}")
+        return 0
+    except (SchemaError, FileNotFoundError) as exc:
+        print(f"[skip] {data_path}: {exc}")
         if is_debug:
             traceback.print_exc()
-    except FileNotFoundError:
-        print(f"[skip] {data_path}: file not found")
+        return 0
 
-    print(f"{data_path.name}")
+    if src.n_recordings == 0:
+        print(f"[skip] {data_path.name}: no recordings")
+        return 0
+    written = 0
 
-    for row in range(src.n_recordings):
+    for recording_index in range(src.n_recordings):
         try:
-            rec = src.load(row)
+            rec = src.load(recording_index)
         except (IndexError, SchemaError) as exc:
-            print(f"  [skip] {exc}")
+            print(f"  [skip] recording {recording_index}: {exc}")
+            if is_debug:
+                traceback.print_exc()
+            continue
 
-        res = sonify(src, settings, rec)
-        if rec.defective is not None:
-            health_status = "defective" if rec.defective else "healthy"
-        else: raise ValueError(f"MISSING DEFECTIVE STATUS FOR RECORDING {data_path.stem}_row{rec.index}")
-        rec_name = f"{data_path.stem}_row{rec.index}_{health_status}"
-        out = out_dir / data_path.stem / rec_name
-        write_wav((out / f"{rec_name}.wav"), res)
-        print(f"  L={res.left}  R={res.right}  drone={res.drone_label}")
-        print(f"  -> {out}  ({res.duration_s:.2f} s at {res.sr} Hz, "
-                f"{res.speed:g}x, source {res.source_duration_s:.1f} s)")
-        for note in res.notes:
+        result = sonify(src, settings, rec)
+        if result is None:
+            continue
+
+        health = "defective" if rec.defective is True else (
+            "healthy" if rec.defective is False else "unknown"
+        )
+        name = f"{data_path.stem}_row{rec.index}_{health}"
+        recording_dir = out_dir / data_path.stem / name
+        wav_path = single_output if single_output is not None else recording_dir / f"{name}.wav"
+        wav_path.parent.mkdir(parents=True, exist_ok=True)
+        write_wav(wav_path, result)
+        print(f"  L={result.left}  R={result.right}  drone={result.drone_label}")
+        print(
+            f"  -> {wav_path} ({result.duration_s:.2f} s at {result.sr} Hz, "
+            f"{result.speed:g}x, source {result.source_duration_s:.1f} s)"
+        )
+        for note in result.notes:
             print(f"  note: {note}")
-        fig = plot_audio(res.audio, res.sr, y_max=y_max)
-        fig.savefig((out / f"{rec_name}.png"))
-        plt.close()
 
-def main():
-    ap = argparse.ArgumentParser(
-        description="Sonify a CNC accelerometer parquet file.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-    )
-    ap.add_argument("input_dir", type=Path, help="dir containing .parquet files")
-    ap.add_argument("-o", "--out", type=Path, default=None,
-                    help="output .wav (only with a single input)")
-    ap.add_argument("--out-dir", type=Path, default=Path("out"),
-                    help="where to write the WAVs (relative to the project folder)")
-    ap.add_argument("--left", default=None,
-                    help="channel for the left ear (default: AcelX / PortaAcelX)")
-    ap.add_argument("--right", default=None,
-                    help="channel for the right ear (default: AcelY / PortaAcelY)")
-    ap.add_argument("--sr", type=int, default=AUDIO_DEFAULTS["out_sr"],
-                    help="output sample rate (44100 or 48000)")
-    ap.add_argument("--vibration", type=float, default=AUDIO_DEFAULTS["gain_vibration"])
-    ap.add_argument("--drone", type=float, default=AUDIO_DEFAULTS["gain_drone"],
-                    help="drone level (0 turns the layer silent)")
-    ap.add_argument("--drone-engine", default=AUDIO_DEFAULTS["drone_engine"],
-                    choices=["auto", "numpy", "strauss"])
-    ap.add_argument("--debug", action="store_true",
-                    help="print the full traceback and the columns found when a "
-                         "file cannot be read")
-    args = ap.parse_args()
-
-    for a_drone in ("auto","off"):
-        for speed, y_max in zip((2.0, 4.0), (6000, 12000)):
-            settings = SonifySettings(
-                out_sr=args.sr, speed=speed,
-                gain_vibration=args.vibration, gain_drone=args.drone,
-                drone_source=a_drone, drone_engine=args.drone_engine,
-                left=args.left, right=args.right,
+        if single_output is None:
+            fig = plot_audio(
+                result.audio,
+                result.sr,
+                orig_fs=rec.fs,
+                speed=result.speed,
             )
-            out_dir = resolve_output(args.out_dir) / f"voltage_{a_drone}" / f"speed_{int(speed)}"
-            for src_path in args.input_dir.glob("*.parquet"):
-                data_path = resolve_input(src_path)
-                path_iter(data_path, out_dir, settings, y_max, is_debug=args.debug)
+            fig.savefig(recording_dir / f"{name}.png")
+            plt.close(fig)
+        written += 1
+    return written
 
-if __name__=="__main__":
+
+def main() -> None:
+    args = parse_args()
+    input_dir = Path(resolve_input(args.input))
+    out_root = Path(resolve_output(args.out_dir))
+    if not input_dir.is_dir():
+        raise NotADirectoryError(f"Input directory does not exist: {input_dir}")
+    parquet_files = sorted(input_dir.glob("*.parquet"))
+    if not parquet_files:
+        raise FileNotFoundError(f"No parquet files found in {input_dir}")
+
+    total_recordings = 0
+    for path in parquet_files:
+        try:
+            source = ParquetSource(path)
+            total_recordings += source.n_recordings
+        except Exception:
+            # path_iter below prints the detailed read/loader error.
+            continue
+    if args.out is not None:
+        if total_recordings != 1:
+            raise ValueError(
+                "--out can only be used when the input directory contains exactly one loadable recording "
+                f"(found {total_recordings})."
+            )
+        if len(args.speeds) != 1 or len(args.drone_sources) != 1:
+            raise ValueError("--out requires exactly one --speeds value and one --drone-sources value.")
+
+    for drone_source in args.drone_sources:
+        for speed in args.speeds:
+            settings = SonifySettings(
+                out_sr=args.sr,
+                speed=speed,
+                gain_vibration=args.vibration,
+                gain_drone=args.drone,
+                drone_source=drone_source,
+                drone_engine=args.drone_engine,
+                left=args.left,
+                right=args.right,
+            )
+            out_dir = out_root / f"voltage_{drone_source}" / f"speed_{speed:g}"
+            for parquet_path in parquet_files:
+                path_iter(
+                    parquet_path, out_dir, settings,
+                    y_max=6000 if speed <= 2 else 12000,
+                    is_debug=args.debug,
+                    single_output=Path(resolve_output(args.out)) if args.out else None,
+                )
+
+
+if __name__ == "__main__":
     main()

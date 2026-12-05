@@ -36,63 +36,106 @@ Layouts (auto-detected, and forced with ``layout``)
             one cutting variable (or set ``segment_columns`` explicitly).
 """
 
-SCHEMA = {
-    # "auto" | "row" | "samples"
-    "layout": "auto",
 
-    # Columns that are never time series: cutting variables, the flag, the fs.
-    # Everything else that holds a time series is detected as a channel.
-    "metadata_columns": ["d", "z", "ap", "ae", "n", "f", "type", "break", "sample_freq"],
-
-    # Any column whose name contains this token is an accelerometer channel.
-    # Case-insensitive; keeps working for AcelX/Y/Z, PortaAcelX, CarneroAcelZ...
+COMMON_SCHEMA = {
+    "metadata_columns": [
+        "d", "z", "ap", "ae", "n", "f", "type", "break",
+        "sample_freq",
+    ],
     "accel_token": "Acel",
-
-    # Wattmeter / spindle power channel (exact name). ``None`` or absent -> the
-    # drone is driven by an RMS envelope of the accelerometer channels instead.
     "power_column": "Vatimetro",
-
-    # Preferred left/right pair, in priority order: the first pair whose two
-    # names are both present wins. Falls back to the first two axes of the
-    # first accelerometer group (X then Y then Z).
-    "preferred_pairs": [("AcelX", "AcelY"), ("PortaAcelX", "PortaAcelY")],
-
-    # Sample frequency: scalar column name, and/or file-metadata key.
-    # Either may be missing; DEFAULT_FS is used as a last resort.
-    "fs_column": "sample_freq",
-    "fs_metadata_key": "sample_freq",
+    "preferred_pairs": [
+        ("AcelX", "AcelY"),
+        ("PortaAcelX", "PortaAcelY"),
+    ],
     "default_fs": 4096.0,
-
-    # Defect flag (the real column is ``break``). Its value encoding is not
-    # known yet: bool, 0/1 and strings are all accepted, case-insensitively.
-    # Anything else is reported as status "unknown" together with the raw value.
     "defect_column": "break",
     "defect_metadata_key": "break",
     "defect_positive_values": [
-        "1", "true", "yes", "y", "t", "break", "broken", "broke", "defect",
-        "defective", "bad", "failed", "fail", "worn", "damaged", "tool_break",
+        "1", "true", "yes", "y", "t", "break", "broken",
+        "broke", "defect", "defective", "bad", "failed",
+        "fail", "worn", "damaged", "tool_break",
     ],
     "defect_negative_values": [
-        "0", "false", "no", "n", "f", "ok", "okay", "good", "healthy", "fine",
-        "none", "stable", "pass", "passed", "new", "intact", "normal",
+        "0", "false", "no", "n", "f", "ok", "okay",
+        "good", "healthy", "fine", "none", "stable",
+        "pass", "passed", "new", "intact", "normal",
     ],
-
-    # File-level parquet metadata key holding the metadata as a JSON object.
     "metadata_json_key": "cnc_metadata",
-
-    # Columns that make a recording boundary in the "samples" layout. ``None``
-    # means: every column that is not a detected signal channel. Set it to
-    # e.g. ["n", "f", "break"] to be explicit, or to a recording-id column.
-    "segment_columns": None,
-
-    # Columns whose name looks like an identifier (``recording_id``, ``segment``)
-    # are treated as metadata, never as a signal channel.
     "id_name_tokens": ["id", "recording", "segment", "run"],
-
-    # Cutting variables to show in the UI. ``None`` means: every scalar
-    # column / metadata entry that is not a signal, not fs and not the flag.
     "variable_columns": None,
 }
+
+
+# FORMAT 1: one row per recording, channels stored as arrays
+SCHEMA_ROW = {
+    **COMMON_SCHEMA,
+    "format": "row",
+    "layout": "row",
+    "fs_column": "sample_freq",
+    "fs_metadata_key": "sample_freq",
+    "segment_columns": None,
+}
+
+
+# FORMAT 2: one row per sample, ordinary scalar channels
+SCHEMA_SAMPLES = {
+    **COMMON_SCHEMA,
+    "format": "samples",
+    "layout": "samples",
+    "fs_column": "sample_freq",
+    "fs_metadata_key": "sample_freq",
+    "segment_columns": None,
+}
+
+
+# FORMAT 3: one row per accelerometer time step,
+# with current channels measured on a separate time axis
+SCHEMA_TIMESTAMPED = {
+    **COMMON_SCHEMA,
+    "format": "timestamped",
+    "layout": "timestamped",
+
+    # Source recording identification
+    "source_column": "source_file",
+
+    # Independent time axes
+    "timestamp_columns": {
+        "accel": "Timestamps - Acc",
+        "current": "Timestamps - Current",
+    },
+
+    # Channel groups
+    "channel_groups": {
+        "accel": {
+            "name_tokens": ["Accelerometer"],
+            "timestamp_key": "accel",
+        },
+        "current": {
+            "name_tokens": ["Current"],
+            "timestamp_key": "current",
+        },
+    },
+
+    # The current columns are sparse on the accelerometer row grid.
+    # Null values must be excluded together with their timestamps.
+    "sparse_channels": True,
+
+    # The two timestamp axes determine their own sampling rates.
+    "fs_column": None,
+    "fs_metadata_key": None,
+
+    # Never use ordinary metadata-based segmentation for this format.
+    "segment_columns": ["source_file"],
+}
+
+
+SCHEMA_PROFILES = {
+    "row": SCHEMA_ROW,
+    "samples": SCHEMA_SAMPLES,
+    "timestamped": SCHEMA_TIMESTAMPED,
+}
+
 
 # --------------------------------------------------------------------------
 # Audio defaults (the UI and CLI override these; they are not schema related)

@@ -1,6 +1,6 @@
 """CNC accelerometer sonification prototype."""
 
-from .config import AUDIO_DEFAULTS, SCHEMA
+from .config import AUDIO_DEFAULTS
 from .core import (
     DRONE_SOURCES,
     SonifyResult,
@@ -23,7 +23,8 @@ from .loader import (
 from .paths import PROJECT_ROOT, project_path, resolve_input, resolve_output
 
 __all__ = [
-    "SCHEMA", "AUDIO_DEFAULTS", "DRONE_SOURCES",
+    
+    "AUDIO_DEFAULTS", "DRONE_SOURCES",
     "Recording", "RecordingInfo", "ParquetSource", "SchemaError",
     "ParquetReadError",
     "load_recording", "load_source", "list_parquet_files", "default_channels",
